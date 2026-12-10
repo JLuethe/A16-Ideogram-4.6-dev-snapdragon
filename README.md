@@ -26,6 +26,32 @@ On December 9, 2026, switching the diffusion checkpoint to Q4_K_M cut a local ed
 
 Both runs selected the Adreno X2-90 through Mesa Turnip (Vulkan 1.4.363). GPU engine counters show where the speedup came from. During Q4 step 3, the GPU was active for 17.57 of 17.61 seconds. During INT8 step 5, the GPU was active for 2.29 of 158 seconds and the process accumulated 2,203 CPU-seconds across cores.
 
+### Four-step edit
+
+With the same Q4 model, photo, prompt, and seed, `--steps 4` produced a deep-blue suit in **85.9 seconds** end to end, about 2.7× faster than the 12-step Q4 run. The face, patches, helmet, and shuttle remain recognizable in this example. The four-step setting is optional. [Four-step image](results/astronaut-blue-q4-4step.png) · [Twelve-step image](results/astronaut-blue-q4-512.png)
+
+### Adreno X2-90 Vulkan tuning
+
+The [A16 Vulkan patch](patches/adreno-x2-90-matmul.patch) changes how ggml divides a 64 × 64 matrix output tile among GPU threads. On the Adreno X2-90 with Mesa Turnip and 64-lane subgroups, the tuned kernel assigns that tile to one subgroup. The diffusion model uses these matrix multiplications in every sampling step.
+
+On December 10, 2026, the tuned build cut mean end-to-end time from **89.8 s to 66.2 s** (26.3% less time) on the four-step, 512 × 512 Q4_K_M edit. The comparison used one binary, switched its Vulkan layout at process start, and ran each layout twice in opposite orders. All four decoded RGB images matched pixel for pixel. Both image processing and text encoding used Vulkan. The system had Mesa Turnip 26.3.1.
+
+| Run order | Upstream layout | A16 layout |
+| --- | ---: | ---: |
+| Upstream first | 85.7 s | 64.3 s |
+| A16 first | 93.9 s | 68.1 s |
+| Mean | **89.8 s** | **66.2 s** |
+
+To build it, follow the pinned runtime checkout below. After updating its submodules and before running CMake, apply the patch from the runtime checkout. Set the path in the first line to your copy of this benchmark repository.
+
+```sh
+a16_repo="$HOME/A16-Ideogram-4.6-dev-snapdragon"
+git -C ggml apply --check "$a16_repo/patches/adreno-x2-90-matmul.patch"
+git -C ggml apply "$a16_repo/patches/adreno-x2-90-matmul.patch"
+```
+
+After building, you can install the tuned executable as `sd-cli-a16` with `install -Dm755 "$SD_CLI" "$HOME/.local/bin/sd-cli-a16"`. Run the four-step edit from the benchmark repository with `python benchmark.py --cli "$SD_CLI" --weights q4 --steps 4 reference.png edited.png`. To compare with the upstream layout using the same binary, prefix that command with `GGML_VK_DISABLE_A16_TUNING=1` and use a fresh output filename.
+
 ### Component checks
 
 Two components also ran independently on the A16 with the weights listed below.

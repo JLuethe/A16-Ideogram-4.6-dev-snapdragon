@@ -18,6 +18,7 @@ def main():
     parser.add_argument("output", type=Path, help="new output PNG")
     parser.add_argument("--cli", default="sd-cli", help="path to the built sd-cli")
     parser.add_argument("--backend", default="vulkan0", choices=("vulkan0", "cpu"))
+    parser.add_argument("--steps", type=int, default=12, help="Euler sampling steps (default: 12)")
     parser.add_argument(
         "--weights",
         choices=checkpoints,
@@ -25,6 +26,8 @@ def main():
         help="diffusion checkpoint format (prefers Q4 when installed)",
     )
     args = parser.parse_args()
+    if args.steps < 1:
+        parser.error("--steps must be positive")
     diffusion = checkpoints[args.weights]
     encoder = models / "text_encoders/Qwen3-VL-8B-Instruct-Q4_K_M.gguf"
     vae = models / "vae/flux2-vae.safetensors"
@@ -42,7 +45,7 @@ def main():
         "--vae", vae,
         "--ref-image", args.reference,
         "-p", "Change the astronaut's orange suit to deep blue. Keep everything else the same.",
-        "-W", "512", "-H", "512", "--steps", "12", "-s", "42",
+        "-W", "512", "-H", "512", "--steps", str(args.steps), "-s", "42",
         "--params-backend", "disk", "--mmap",
         "-o", args.output,
     ]
