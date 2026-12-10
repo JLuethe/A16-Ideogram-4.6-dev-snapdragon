@@ -52,7 +52,79 @@ git -C ggml apply "$a16_repo/patches/adreno-x2-90-matmul.patch"
 
 After building, you can install the tuned executable as `sd-cli-a16` with `install -Dm755 "$SD_CLI" "$HOME/.local/bin/sd-cli-a16"`. Run the four-step edit from the benchmark repository with `python benchmark.py --cli "$SD_CLI" --weights q4 --steps 4 reference.png edited.png`. To compare with the upstream layout using the same binary, prefix that command with `GGML_VK_DISABLE_A16_TUNING=1` and use a fresh output filename.
 
+### Faster previews
+
+The tuned GPU build can use different sizes for the reference and output. On the astronaut edit, a 256-pixel reference produced a blue suit in under 20 seconds at preview size. At 512 × 512 output, reducing the reference size softened the face and suit patches. Keep the full reference when those details matter.
+
+| Reference | Output | Elapsed time, Q4, three Euler steps |
+| --- | --- | --- |
+| 256 × 256 | 256 × 256 | 19.8 s |
+| 256 × 256 | 384 × 384 | 29.2 s |
+| 256 × 256 | 512 × 512 | 45.8 s |
+| 512 × 512 | 384 × 384 | 38.9–39.0 s |
+| 512 × 512 | 512 × 512 | 51.7–54.5 s in the comparison runs |
+
+`--reference-size` uses Pillow to resize a temporary copy, preserves the aspect ratio, and includes resizing in the elapsed time. Omit it to use the original photo. To reproduce the fastest preview, run the following in the benchmark directory.
+
+```sh
+python benchmark.py --cli sd-cli-a16 --weights q4 --steps 3 --size 256 --reference-size 256 reference.png preview.png
+```
+
+### Reuse the model for a session of edits
+
+For several edits in a row, build the `sd-server` target in the same patched runtime checkout as `sd-cli` (`cmake --build build --target sd-server -j4`). A persistent server reuses loaded model components. When the photo and prompt match, it can also reuse the encoded prompt across seeds. In two local sessions with a 256 × 256 photo and output, the first request took 19.0–20.5 s and a new color prompt took 12.2–13.4 s. Changing just the seed took 12.5 s in one verified run. All used three Euler steps.
+
+With the full 512 × 512 photo and output, changing the suit to green took 48.8 s on the warm server and 55.6 s in a fresh CLI process. The two outputs matched pixel for pixel. Diffusion sampling accounted for 41.1 s of the warm request.
+
+Start the local server from this repository. The helper uses the tuned A16 server in `PATH` or the local A16 build directory. For another build location, pass `--server /path/to/sd-server`. The client requires Pillow and curl. Press Ctrl+C in the server terminal to release the model after editing.
+
+```sh
+python edit.py serve
+```
+
+Use another terminal for edits. With the original astronaut photo in `reference.png`, the following requests use the same server. The first renders a preview, the second transfers the generated hue to the selected fabric at the original photo dimensions, and the third regenerates the full frame. Each command expects a new output filename.
+
+```sh
+prompt="Change the astronaut's orange suit to bright green. Keep everything else the same."
+python edit.py edit reference.png preview.png --prompt "$prompt"
+python edit.py edit reference.png shirt.png --mask results/astronaut-suit-mask.png --recolor --prompt "$prompt"
+python edit.py edit reference.png full.png --size 512 --prompt "$prompt"
+```
+
+### Editing a garment at the original photo size
+
+If you already know the color, the `color` command works directly on the masked photo using Pillow on the CPU. It accepts color names or RGB hex codes and runs without the model server. It maps the fabric's median brightness to the chosen color, retains shadows and highlights, and blends soft mask edges. Black and white reserve a little tonal range for visible folds.
+
+```sh
+python edit.py color reference.png forest-green.png --mask results/astronaut-suit-mask.png --color '#228b22'
+```
+
+Eight forest-green edits on the A16 took a median **0.136 s** from launching Python to process exit, including reading the photo and mask and saving a 512 × 512 PNG. All 194,403 pixels outside the mask matched the original. This timing assumes the mask is already prepared. Use the prompt-based editor for changes that require the model to generate patterns or material details. [View the CPU recolor](results/astronaut-forest-green.png)
+
+Supply a grayscale mask matching the oriented photo, with white on the garment, black on areas to preserve, and gray at soft edges. The [example mask](results/astronaut-suit-mask.png) is specific to the original 512 × 512 astronaut photo. The client crops around the selection, includes context, and fits the crop into the model canvas (256 × 256 by default). It blends the result back at the original coordinates. Mask preparation time is separate from the edit timings.
+
+Use `--recolor` for a single hue on colored fabric. It takes the dominant hue from the generated patch and applies it to the source fabric while preserving texture, saturation and brightness. For patterns, neutral colors, or structural edits, omit that flag to blend the generated pixels directly. A tighter mask preserves more of the surroundings. [Example recolor](results/astronaut-green-masked.png)
+
+In a matched warm-server session, the texture-preserving recolor took 13.5 s and the full-frame green edit took 48.4 s using the same source, prompt and seed. Both output files were 512 × 512. Two repeats of the recolor with the conditioning cached took 11.3 s each. The direct masked edit took 12.4 s in a separate session. These times include reading the photo, preparing the crop, making the request, compositing and saving the PNG as applicable. All 194,403 pixels outside the nonzero mask matched the source exactly. Thin warm-colored edges remain where the mask misses the fabric.
+
+For prompt-based edits to a narrow region, add `--trim-padding`. The client keeps the same long edge and rounds the short edge up to the next 32 pixels, with a minimum of 64. This reduces both reference encoding and diffusion work. The generated detail can change with the canvas shape, even at the same seed. With the supplied sleeve mask, the model works at 160 × 256 and the client composites back to the 512 × 512 original.
+
+```sh
+python edit.py edit reference.png sleeve.png --mask results/astronaut-sleeve-mask.png --trim-padding \
+  --prompt "Change the astronaut's orange suit to bright green. Keep everything else the same."
+```
+
+After warming both canvas sizes, the three-step green sleeve edit averaged **8.06 s** at 160 × 256 and **12.42 s** at 256 × 256 (two runs each in opposite order). Both produced a green sleeve and preserved every pixel outside the mask. A separate request for a blue sleeve with two white stripes failed to produce the requested pattern on either canvas. [View the Ideogram sleeve edit](results/astronaut-green-sleeve.png)
+
+### Additional GPU kernel trial
+
+We compiled an isolated variant that doubled the reduction tile depth for the existing X2-90 medium matrix multiplication layout (16 to 32 for the regular path, 32 to 64 for the quantized path). Four three-step, 512 × 512 blue edits ran in baseline / candidate / candidate / baseline order. The existing kernel took 51.5 and 51.6 s. The candidate took 70.2 and 69.9 s. All four images matched pixel for pixel. The published patch and default server use the faster existing layout.
+
+A later compiled trial tested three more variants on two actual model weight matrices. Splitting the output tile between two 64-lane subgroups along rows or columns slowed both projections. Halving the regular kernel's reduction depth from 16 to 8 tied the baseline on the matrix tests. In four complete 512 × 512 edits the existing build took 54.9 and 56.0 s and the shorter-depth candidate took 56.8 and 56.0 s. The four images matched pixel for pixel. The default remains the earlier single-subgroup implementation.
+
 ### Component checks
+
+An earlier paired four-step, 512 × 512 test on the Hexagon-enabled CLI placed only Qwen3-VL prompt encoding on the NPU. The GPU-only run took 85.3 s, including 3.45 s for the prompt. The hybrid run took 83.5 s, including 1.57 s for the prompt. Diffusion took about 74.5 s in both. This was one pair on an earlier build. The resulting images differed by an average of 0.23 per RGB channel on a 0–255 scale.
 
 Two components also ran independently on the A16 with the weights listed below.
 
