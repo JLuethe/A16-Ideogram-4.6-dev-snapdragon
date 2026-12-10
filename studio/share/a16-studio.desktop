@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=A16 Photo Studio
+Comment=Select, recolor, and edit photos locally
+Comment[da]=Markér, farvelæg og redigér fotos lokalt
+Comment[ar]=حدد الصور وأعد تلوينها وحررها محليًا
+Exec=a16-studio %f
+Icon=a16-studio
+Terminal=false
+MimeType=image/png;image/jpeg;image/webp;
+Categories=Graphics;Photography;
+StartupWMClass=a16-studio

@@ -2,6 +2,10 @@
 
 An independent project exploring local image generation and editing on the Snapdragon X2 Elite Extreme Zenbook A16 (UX3607OA) running Omarchy Linux.
 
+## Desktop photo editor
+
+A16 Photo Studio includes click selection, brush and eraser controls, a CPU color picker, and local Ideogram prompt editing in one window. It supports before/after comparison, reusable masks, and full-resolution PNG export. [Build, launch, and use the editor](studio/README.md)
+
 ## Model files
 
 Ideogram maintains the inference code on GitHub and distributes the weights on Hugging Face. Sign in to Hugging Face and accept Ideogram’s model terms to download the weights. Store downloaded files in `models/` at the root of this repository. Git ignores that directory.

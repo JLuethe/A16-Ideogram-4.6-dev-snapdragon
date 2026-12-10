@@ -1,0 +1,14 @@
+name: Desktop editor
+on:
+  push:
+  pull_request:
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    container: archlinux:base
+    steps:
+      - run: pacman -Syu --noconfirm --needed base-devel git cmake ninja qt6-base qt6-declarative qt6-svg python-pillow ttf-dejavu
+      - uses: actions/checkout@v4
+      - run: studio/bin/test
+        env:
+          QT_QUICK_BACKEND: software
