@@ -2,12 +2,16 @@
 
 import argparse
 import base64
+import http.client
 from io import BytesIO
 from itertools import accumulate
 import json
 import os
 from pathlib import Path
+import select
 import shutil
+import socket as sockets
+import sys
 import subprocess
 import tempfile
 import time
@@ -34,7 +38,64 @@ def serve(args):
     os.execvp(cmd[0], cmd)
 
 
-def request_edit(photo, side, prompt, seed, socket, trim_padding=False):
+def studio_job(socket_path, png, canvas, prompt, seed):
+    """Run one native server job. Studio sends cancel on stdin and reads JSON progress."""
+    def request(method, route, data=None):
+        connection = http.client.HTTPConnection("localhost", timeout=15)
+        try:
+            connection.sock = sockets.socket(sockets.AF_UNIX, sockets.SOCK_STREAM)
+            connection.sock.settimeout(15)
+            connection.sock.connect(str(socket_path))
+            connection.request(method, route, json.dumps(data) if data is not None else None,
+                               {"Content-Type": "application/json"})
+            response = connection.getresponse()
+            body = json.load(response)
+            if response.status >= 400:
+                raise RuntimeError(str(body.get("error", response.reason)))
+            return body
+        finally:
+            connection.close()
+
+    job = request("POST", "/sdcpp/v1/img_gen",
+                  {"prompt": prompt, "width": canvas[0], "height": canvas[1], "seed": seed,
+                   "ref_images": [base64.b64encode(png).decode("ascii")], "output_format": "png"})
+    route = "/sdcpp/v1/jobs/" + job["id"]
+    cancelled = False
+    terminal = False
+    try:
+        previous = None
+        while True:
+            snapshot = request("GET", route)
+            status = snapshot["status"]
+            progress = snapshot.get("progress") or {}
+            event = {key: progress.get(key) for key in ("stage", "completed", "total")}
+            event["stage"] = event["stage"] or status
+            if event != previous:
+                print(json.dumps(event), flush=True)
+                previous = event
+            if status in ("completed", "cancelled", "failed"):
+                terminal = True
+                if cancelled or status == "cancelled":
+                    raise SystemExit(130)
+                if status == "failed":
+                    raise RuntimeError(str(snapshot.get("error")))
+                return snapshot["result"]["images"][0]["b64_json"]
+            if cancelled:
+                time.sleep(0.25)
+            elif select.select([sys.stdin], [], [], 0.25)[0]:
+                command = sys.stdin.readline()
+                if not command or command.strip() == "cancel":
+                    request("POST", route + "/cancel")
+                    cancelled = True
+    finally:
+        if not terminal and not cancelled:
+            try:
+                request("POST", route + "/cancel")
+            except (OSError, ValueError, RuntimeError, http.client.HTTPException):
+                pass
+
+
+def request_edit(photo, side, prompt, seed, socket, trim_padding=False, studio=False):
     longest = max(photo.size)
     fitted = tuple(max(1, round(side * length / longest)) for length in photo.size)
     scaled = photo.resize(fitted, Image.Resampling.LANCZOS)
@@ -47,16 +108,19 @@ def request_edit(photo, side, prompt, seed, socket, trim_padding=False):
     frame.paste(scaled, (left, top))
     encoded = BytesIO()
     frame.save(encoded, "PNG")
-    options = json.dumps({"seed": seed})
-    result = subprocess.run([
-        "curl", "--silent", "--show-error", "--fail-with-body", "--unix-socket", str(socket),
-        "-F", "image=@-;filename=input.png;type=image/png", "-F", f"size={canvas[0]}x{canvas[1]}",
-        "--form-string", f"prompt={prompt}<sd_cpp_extra_args>{options}</sd_cpp_extra_args>",
-        "http://localhost/v1/images/edits",
-    ], input=encoded.getvalue(), stdout=subprocess.PIPE)
-    if result.returncode:
-        raise SystemExit(result.stdout[:500].decode(errors="replace") or "Start the server with edit.py serve.")
-    payload = json.loads(result.stdout)["data"][0]["b64_json"]
+    if studio:
+        payload = studio_job(socket, encoded.getvalue(), canvas, prompt, seed)
+    else:
+        options = json.dumps({"seed": seed})
+        result = subprocess.run([
+            "curl", "--silent", "--show-error", "--fail-with-body", "--unix-socket", str(socket),
+            "-F", "image=@-;filename=input.png;type=image/png", "-F", f"size={canvas[0]}x{canvas[1]}",
+            "--form-string", f"prompt={prompt}<sd_cpp_extra_args>{options}</sd_cpp_extra_args>",
+            "http://localhost/v1/images/edits",
+        ], input=encoded.getvalue(), stdout=subprocess.PIPE)
+        if result.returncode:
+            raise SystemExit(result.stdout[:500].decode(errors="replace") or "Start the server with edit.py serve.")
+        payload = json.loads(result.stdout)["data"][0]["b64_json"]
     with Image.open(BytesIO(base64.b64decode(payload, validate=True))) as image:
         if image.size != canvas:
             raise SystemExit(f"Unexpected server output dimensions {image.size}")
@@ -116,7 +180,7 @@ def edit(args):
         box = (max(0, x0 - margin), max(0, y0 - margin),
                min(photo.width, x1 + margin), min(photo.height, y1 + margin))
         crop = photo.crop(box)
-        patch = request_edit(crop, args.size, args.prompt, args.seed, args.socket, args.trim_padding)
+        patch = request_edit(crop, args.size, args.prompt, args.seed, args.socket, args.trim_padding, args.studio_job)
         patch = patch.resize(crop.size, Image.Resampling.LANCZOS)
         selection = mask.crop(box)
         if args.recolor:
@@ -124,7 +188,7 @@ def edit(args):
         photo.paste(patch, box, selection)
         output = photo
     else:
-        output = request_edit(photo, args.size, args.prompt, args.seed, args.socket, args.trim_padding)
+        output = request_edit(photo, args.size, args.prompt, args.seed, args.socket, args.trim_padding, args.studio_job)
 
     save_output(output, args.output, start)
 
@@ -183,6 +247,7 @@ def main():
                         help="transfer the generated garment's dominant hue while preserving the original texture")
     client.add_argument("--size", type=int, choices=(256, 384, 512), default=256,
                         help="model canvas side (default: 256). A masked output retains the photo dimensions.")
+    client.add_argument("--studio-job", action="store_true", help=argparse.SUPPRESS)
     client.add_argument("--seed", type=int, default=42)
     client.add_argument("--trim-padding", action="store_true",
                         help="reduce the model canvas along the short edge for rectangular photos or masks")

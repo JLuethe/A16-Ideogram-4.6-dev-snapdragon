@@ -20,7 +20,22 @@ class Backend : public QObject {
     Q_PROPERTY(bool canRedo READ canRedo NOTIFY changed)
     Q_PROPERTY(int photoVersion READ photoVersion NOTIFY changed)
     Q_PROPERTY(int revision READ revision NOTIFY changed)
+    Q_PROPERTY(int softness READ softness NOTIFY changed)
+    Q_PROPERTY(bool previewAvailable READ previewAvailable NOTIFY previewChanged)
+    Q_PROPERTY(int previewVersion READ previewVersion NOTIFY previewChanged)
+    Q_PROPERTY(bool cancellable READ cancellable NOTIFY changed)
+    Q_PROPERTY(int stepsDone READ stepsDone NOTIFY changed)
+    Q_PROPERTY(int stepsTotal READ stepsTotal NOTIFY changed)
   public:
+    int softness() const { return m_state.softness; }
+    bool previewAvailable() const { return !m_preview.isNull(); }
+    int previewVersion() const { return m_previewVersion; }
+    bool cancellable() const { return m_modelJob && !m_cancelled; }
+    int stepsDone() const { return m_stepsDone; }
+    int stepsTotal() const { return m_stepsTotal; }
+    Q_INVOKABLE void setSoftness(int pixels);
+    Q_INVOKABLE void previewColor(QColor color);
+    Q_INVOKABLE void cancelJob();
     explicit Backend(QObject *parent = nullptr);
     ~Backend() override;
     QString name() const { return m_name; }
@@ -42,7 +57,7 @@ class Backend : public QObject {
     Q_INVOKABLE void beginStroke(double x, double y, double radius, bool erase);
     Q_INVOKABLE void extendStroke(double x, double y);
     Q_INVOKABLE void endStroke();
-    Q_INVOKABLE void selectAt(double x, double y, int tolerance);
+    Q_INVOKABLE void selectAt(double x, double y, int tolerance, bool subtract = false);
     Q_INVOKABLE void clearMask();
     Q_INVOKABLE void undo();
     Q_INVOKABLE void redo();
@@ -51,16 +66,28 @@ class Backend : public QObject {
     void changed();
     void resultReady();
     void photoReady();
+    void previewChanged();
 
   private:
     struct State {
         QImage mask, result;
         quint64 id = 0;
         bool hasMask = false;
+        int softness = 0;
     };
     State m_state;
     QList<State> m_undo, m_redo;
-    QImage m_photo;
+    QImage m_photo, m_preview;
+    mutable QImage m_effective;
+    mutable qint64 m_effectiveKey = 0;
+    mutable int m_effectiveRadius = -1;
+    int m_previewVersion = 0, m_stepsDone = 0, m_stepsTotal = 0;
+    bool m_previewRunning = false, m_previewQueued = false, m_modelJob = false, m_cancelled = false;
+    qint64 m_previewMaskKey = 0;
+    QColor m_previewColor;
+    QImage effectiveMask() const;
+    void renderPreview();
+    void readProgress();
     quint64 m_serial = 0, m_saved = 0;
     int m_revision = 0, m_photoVersion = 0;
     bool m_busy = false, m_stroke = false, m_erase = false;

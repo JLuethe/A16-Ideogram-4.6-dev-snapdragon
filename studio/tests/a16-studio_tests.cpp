@@ -198,6 +198,24 @@ class A16PhotoStudioTests : public QObject {
         QVERIFY(editor.image("mask").pixelColor(48, 20).alpha() > 0);
         editor.redo();
         QCOMPARE(editor.image("mask").pixelColor(48, 20).alpha(), 0);
+        editor.selectAt(.25, .3, 40, true);
+        QTRY_VERIFY(!editor.busy());
+        QCOMPARE(editor.image("mask").pixelColor(15, 12).alpha(), 0);
+        editor.undo();
+        QCOMPARE(editor.image("mask").pixelColor(15, 12).alpha(), 255);
+        editor.setSoftness(3);
+        const auto softened = editor.image("mask");
+        QCOMPARE(softened.pixelColor(9, 12).alpha(), 0);
+        QVERIFY(softened.pixelColor(10, 12).alpha() > 0 && softened.pixelColor(10, 12).alpha() < 255);
+        QCOMPARE(softened.pixelColor(17, 14).alpha(), 255);
+        editor.setSoftness(6);
+        editor.setSoftness(3);
+        QCOMPARE(editor.image("mask"), softened);
+        editor.previewColor(QColor("#5577aa"));
+        editor.previewColor(QColor("#228b22"));
+        QTRY_VERIFY(editor.previewAvailable() &&
+                    editor.image("preview").pixelColor(15, 12) == QColor("#228b22"));
+        QCOMPARE(editor.image("preview").pixelColor(48, 20), source.pixelColor(48, 20));
         editor.save(dir.filePath("mask.png"), true);
         QTRY_VERIFY(!editor.busy());
         editor.clearMask();
@@ -212,6 +230,12 @@ class A16PhotoStudioTests : public QObject {
         QCOMPARE(result.size(), source.size());
         QCOMPARE(result.pixelColor(48, 20), source.pixelColor(48, 20));
         QCOMPARE(result.pixelColor(15, 12), QColor("#228b22"));
+        editor.apply("Change the color.", true);
+        QVERIFY(editor.cancellable());
+        editor.cancelJob();
+        QTRY_VERIFY(!editor.busy());
+        QCOMPARE(editor.status(), QString("Edit cancelled"));
+        QCOMPARE(editor.image("result"), result);
         editor.save(path, false);
         QCOMPARE(QImage(path).pixelColor(15, 12), source.pixelColor(15, 12));
         editor.save(dir.filePath("out.png"), false);
@@ -233,6 +257,19 @@ class A16PhotoStudioTests : public QObject {
         QTemporaryDir temp;
         QImage last;
         for (const QString &color : {QString("deep blue"), QString("bright green")}) {
+            if (!last.isNull()) {
+                editor.apply("Make the suit yellow.", true, 384);
+                QTRY_VERIFY_WITH_TIMEOUT(editor.stepsTotal() > 0 || !editor.busy(), 90000);
+                QVERIFY2(editor.stepsTotal() > 0, qPrintable(editor.status()));
+                QElapsedTimer cancelTime;
+                cancelTime.start();
+                qInfo() << "Cancelling at" << editor.status();
+                editor.cancelJob();
+                QTRY_VERIFY_WITH_TIMEOUT(!editor.busy(), 90000);
+                QCOMPARE(editor.status(), QString("Edit cancelled"));
+                QCOMPARE(editor.image("result"), last);
+                qInfo() << "Server acknowledged cancellation in" << cancelTime.elapsed() << "ms";
+            }
             QElapsedTimer elapsed;
             elapsed.start();
             editor.apply(QString("Change the astronaut's orange suit to %1. Keep everything else the same.")
@@ -475,6 +512,9 @@ class A16PhotoStudioTests : public QObject {
         auto spot = canvas->mapToScene(QPointF(canvas->width() * .18, canvas->height() * .63)).toPoint();
         QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, spot);
         QTRY_VERIFY(backend.selected());
+        auto otherPanel = canvas->mapToScene(QPointF(canvas->width() * .62, canvas->height() * .58)).toPoint();
+        QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, otherPanel);
+        QTRY_VERIFY(!backend.busy());
         QTest::keyClick(window, Qt::Key_B);
         QTRY_COMPARE(window->property("tool").toString(), QString("brush"));
         QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, spot + QPoint(0, -40));
@@ -503,17 +543,59 @@ class A16PhotoStudioTests : public QObject {
         QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier,
                           selectTab->mapToScene(selectTab->boundingRect().center()).toPoint());
         QCOMPARE(window->property("view").toString(), QString("mask"));
+        auto click = [&](QQuickItem *i) {
+            QVERIFY(i);
+            QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier,
+                              i->mapToScene(i->boundingRect().center()).toPoint());
+        };
+        click(item(window->contentItem(), "zoomIn"));
+        QVERIFY(window->property("zoom").toDouble() > 1);
+        auto *surface = item(window->contentItem(), "panSurface");
+        QVERIFY(surface);
+        auto center = surface->mapToScene(surface->boundingRect().center()).toPoint();
+        QTest::mousePress(window, Qt::MiddleButton, Qt::NoModifier, center);
+        QTest::mouseMove(window, center + QPoint(0, 35));
+        QTest::mouseRelease(window, Qt::MiddleButton, Qt::NoModifier, center + QPoint(0, 35));
+        QVERIFY(window->property("offsetY").toDouble() > 0);
+        QTest::keyClick(window, Qt::Key_B);
+        const auto detail = canvas->mapToScene(QPointF(canvas->width() * .55, canvas->height() * .41));
+        QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, detail.toPoint());
+        const auto zoomedMask = backend.image("mask");
+        QVERIFY(zoomedMask.pixelColor(int(.55 * zoomedMask.width()), int(.41 * zoomedMask.height())).alpha() > 0);
+        QTest::keyClick(window, Qt::Key_Z, Qt::ControlModifier);
+        QTest::keyClick(window, Qt::Key_0);
+        QCOMPARE(window->property("zoom").toDouble(), 1.);
+        click(item(window->contentItem(), "liveTab"));
+        QTRY_VERIFY(backend.previewAvailable());
+        auto previous = backend.previewVersion();
+        window->setProperty("swatch", QColor("#2853a6"));
+        QTRY_VERIFY(backend.previewVersion() > previous);
+        click(item(window->contentItem(), "compare"));
+        QTRY_VERIFY(window->property("comparing").toBool());
+        auto *divider = item(window->contentItem(), "comparisonDivider");
+        QVERIFY(divider && divider->isVisible());
+        auto handle = divider->mapToScene(divider->boundingRect().center()).toPoint();
+        QTest::mousePress(window, Qt::LeftButton, Qt::NoModifier, handle);
+        QTest::mouseMove(window, handle - QPoint(90, 0));
+        QTest::mouseRelease(window, Qt::LeftButton, Qt::NoModifier, handle - QPoint(90, 0));
+        QVERIFY(window->property("split").toDouble() < .45);
+        if (!outputDirectory.isEmpty()) {
+            QTest::qWait(250);
+            QVERIFY(window->grabWindow().save(QDir(outputDirectory).filePath("studio-compare.png")));
+        }
+        click(selectTab);
         auto *modelTab = item(window->contentItem(), "modelTab");
         QVERIFY(modelTab);
         QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier,
                           modelTab->mapToScene(modelTab->boundingRect().center()).toPoint());
         auto *prompt = item(window->contentItem(), "prompt");
         QVERIFY(prompt && prompt->isVisible());
+        const auto toolBeforeTyping = window->property("tool").toString();
         prompt->forceActiveFocus();
         for (auto k : {Qt::Key_B, Qt::Key_L, Qt::Key_U, Qt::Key_E})
             QTest::keyClick(window, k);
         QTRY_COMPARE(prompt->property("text").toString(), QString("blue"));
-        QCOMPARE(window->property("tool").toString(), QString("erase"));
+        QCOMPARE(window->property("tool").toString(), toolBeforeTyping);
         const QString artifactDir = qEnvironmentVariable("A16_TEST_ARTIFACTS");
         if (!artifactDir.isEmpty()) {
             QTest::qWait(250);

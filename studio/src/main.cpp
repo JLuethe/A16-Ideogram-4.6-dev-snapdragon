@@ -22,12 +22,12 @@ int main(int argc, char *argv[]) {
         return 0;
     }
     if (argc > 1 && std::strcmp(argv[1], "--version") == 0) {
-        std::puts("A16 Photo Studio 0.1.0");
+        std::puts("A16 Photo Studio 0.2.0");
         return 0;
     }
     QGuiApplication app(argc, argv);
     app.setApplicationName("a16-studio");
-    app.setApplicationVersion("0.1.0");
+    app.setApplicationVersion("0.2.0");
 
     // Matches the window to a16-studio.desktop, so the compositor (Wayland app_id)
     // and the launcher pick up the installed icon. The compiled-in copy covers

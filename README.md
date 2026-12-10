@@ -4,7 +4,7 @@ An independent project exploring local image generation and editing on the Snapd
 
 ## Desktop photo editor
 
-A16 Photo Studio includes click selection, brush and eraser controls, a CPU color picker, and local Ideogram prompt editing in one window. It supports before/after comparison, reusable masks, and full-resolution PNG export. [Build, launch, and use the editor](studio/README.md)
+A16 Photo Studio lets you select a garment, zoom in to refine its edges, and preview colors with a draggable before/after divider. You can also run a local Ideogram prompt edit, follow its sampling progress, and cancel it from the editor. Export saves the edited photo at its original resolution. [Build, launch, and use the editor](studio/README.md)
 
 ## Model files
 

@@ -1,10 +1,13 @@
 #include "backend.h"
+#include "maskrender.h"
 #include <QBitArray>
 #include <QCoreApplication>
 #include <QDir>
 #include <QFileInfo>
 #include <QFutureWatcher>
 #include <QImageReader>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QPainter>
 #include <QSaveFile>
 #include <QStandardPaths>
@@ -41,7 +44,7 @@ QPointF position(double x, double y, QSize size) {
     return {qBound(0., x, 1.) * (size.width() - 1), qBound(0., y, 1.) * (size.height() - 1)};
 }
 // Compare hue separately from brightness, so a shirt's folds can join the same region.
-QImage region(QImage photo, QImage mask, QPoint seed, int tolerance) {
+QImage region(QImage photo, QImage mask, QPoint seed, int tolerance, bool subtract) {
     photo = photo.scaled(mask.size(), Qt::IgnoreAspectRatio, Qt::SmoothTransformation)
                 .convertToFormat(QImage::Format_RGB32);
     QRgb origin = photo.pixel(seed);
@@ -57,8 +60,8 @@ QImage region(QImage photo, QImage mask, QPoint seed, int tolerance) {
         QRgb pixel = photo.pixel(x, y);
         // A sharp boundary may separate two similarly colored objects. A neighbor
         // rejected along this edge can still be reached through a gentler one.
-        int contrast = std::max({qAbs(qRed(pixel)-qRed(from)), qAbs(qGreen(pixel)-qGreen(from)),
-                                 qAbs(qBlue(pixel)-qBlue(from))});
+        int contrast = std::max({qAbs(qRed(pixel) - qRed(from)), qAbs(qGreen(pixel) - qGreen(from)),
+                                 qAbs(qBlue(pixel) - qBlue(from))});
         if (contrast > 18 + tolerance / 2)
             return;
         visited.setBit(i);
@@ -70,7 +73,7 @@ QImage region(QImage photo, QImage mask, QPoint seed, int tolerance) {
                                : (ss < 48 + tolerance / 2);
         if (!similar || qAbs(vv - v) > 30 + tolerance * 1.7)
             return;
-        mask.setPixelColor(x, y, overlay);
+        mask.setPixelColor(x, y, subtract ? QColor(Qt::transparent) : overlay);
         queue.append(i);
     };
     visit(seed.y() * w + seed.x(), origin);
@@ -109,7 +112,12 @@ Backend::Backend(QObject *parent) : QObject(parent) {
         if (e == QProcess::FailedToStart)
             finish(m_client.errorString());
     });
+    connect(&m_client, &QProcess::readyReadStandardOutput, this, &Backend::readProgress);
     connect(&m_client, &QProcess::finished, this, [this](int code, QProcess::ExitStatus status) {
+        if (m_cancelled && (code == 130 || code == 0)) {
+            finish(tr("Edit cancelled"));
+            return;
+        }
         if (code || status != QProcess::NormalExit) {
             finish(QString::fromUtf8(m_client.readAllStandardError()).trimmed().right(1200));
             return;
@@ -117,6 +125,10 @@ Backend::Backend(QObject *parent) : QObject(parent) {
         QString output = m_temp.filePath("output.png");
         readAsync([output] { return QImage(output); },
                   [this](QImage img) {
+                      if (m_cancelled) {
+                          finish(tr("Edit cancelled"));
+                          return;
+                      }
                       if (img.isNull() || img.size() != m_photo.size()) {
                           finish(tr("Invalid output image."));
                           return;
@@ -130,7 +142,7 @@ Backend::Backend(QObject *parent) : QObject(parent) {
     m_server.setProcessChannelMode(QProcess::MergedChannels);
     connect(&m_server, &QProcess::readyReadStandardOutput, this, [this] {
         m_log = (m_log + QString::fromUtf8(m_server.readAllStandardOutput())).right(8000);
-        if (!m_pending.isEmpty() && m_log.contains("listening on:")) {
+        if (!m_pending.isEmpty() && !m_cancelled && m_log.contains("listening on:")) {
             m_pending.clear();
             m_startup.stop();
             startClient();
@@ -140,7 +152,7 @@ Backend::Backend(QObject *parent) : QObject(parent) {
         if (!m_pending.isEmpty()) {
             m_pending.clear();
             m_startup.stop();
-            finish(tr("Server stopped. %1").arg(m_log.right(500)));
+            finish(m_cancelled ? tr("Edit cancelled") : tr("Server stopped. %1").arg(m_log.right(500)));
         }
     });
     connect(&m_server, &QProcess::errorOccurred, this, [this](QProcess::ProcessError e) {
@@ -182,17 +194,28 @@ void Backend::readAsync(std::function<QImage()> work, std::function<void(QImage)
     watcher->setFuture(QtConcurrent::run(std::move(work)));
 }
 void Backend::update() {
+    if (m_previewMaskKey && effectiveMask().cacheKey() != m_previewMaskKey) {
+        m_previewMaskKey = 0;
+        m_preview = {};
+        m_previewQueued = false;
+        emit previewChanged();
+    }
     ++m_revision;
     emit changed();
 }
 void Backend::finish(const QString &message) {
+    m_modelJob = false;
+    m_cancelled = false;
+    m_stepsDone = m_stepsTotal = 0;
     m_status = message;
     m_busy = false;
     update();
 }
 QImage Backend::image(const QString &key) const {
+    if (key == "preview")
+        return m_preview;
     if (key == "mask")
-        return m_state.mask;
+        return effectiveMask();
     if (key == "result")
         return m_state.result;
     return m_photo;
@@ -278,6 +301,7 @@ void Backend::openMask(const QString &path) {
                 return;
             }
             remember();
+            m_state.softness = 0;
             m_state.mask = m;
             m_state.hasMask = anyCoverage(m);
             m_state.result = {};
@@ -294,7 +318,7 @@ void Backend::save(const QString &path, bool mask) {
     }
     m_busy = true;
     emit changed();
-    auto im = mask ? m_state.mask : m_state.result;
+    auto im = mask ? effectiveMask() : m_state.result;
     auto *watcher = new QFutureWatcher<QString>(this);
     connect(watcher, &QFutureWatcher<QString>::finished, this, [this, watcher, mask] {
         auto error = watcher->result();
@@ -353,18 +377,22 @@ void Backend::endStroke() {
         update();
     }
 }
-void Backend::selectAt(double x, double y, int tolerance) {
-    if (m_busy || m_photo.isNull())
+void Backend::selectAt(double x, double y, int tolerance, bool subtract) {
+    if (m_busy || m_photo.isNull() || (subtract && !selected()))
         return;
     m_busy = true;
     m_status = tr("Selecting connected colors…");
     emit changed();
     readAsync([im = m_photo, mask = m_state.mask, seed = position(x, y, m_state.mask.size()).toPoint(),
-               tolerance] { return region(im, mask, seed, tolerance); },
+               tolerance, subtract] { return region(im, mask, seed, tolerance, subtract); },
               [this](QImage mask) {
+                  if (m_state.mask == mask) {
+                      finish({});
+                      return;
+                  }
                   remember();
                   m_state.mask = mask;
-                  m_state.hasMask = true;
+                  m_state.hasMask = anyCoverage(mask);
                   m_state.result = {};
                   finish({});
               });
@@ -406,17 +434,20 @@ void Backend::apply(const QString &value, bool model, int side) {
         return;
     }
     m_busy = true;
-    m_status = model ? tr("Generating edit…") : tr("Applying color…");
+    m_modelJob = model;
+    m_cancelled = false;
+    m_status = model ? tr("Preparing photo…") : tr("Applying color…");
     emit changed();
     QString source = m_temp.filePath("source.png"), mask = m_temp.filePath("mask.png"),
             output = m_temp.filePath("output.png");
     m_args = {m_helper, model ? "edit" : "color", source, output, "--mask", mask};
     if (model)
-        m_args << "--prompt" << value << "--size" << QString::number(side) << "--trim-padding";
+        m_args << "--prompt" << value << "--size" << QString::number(side) << "--trim-padding"
+               << "--studio-job";
     else
         m_args << "--color" << value;
     readAsync(
-        [photo = m_photo, selection = m_state.mask, source, mask, output] {
+        [photo = m_photo, selection = effectiveMask(), source, mask, output] {
             QFile::remove(output);
             if (!QFileInfo::exists(source) && !photo.save(source)) {
                 QFile::remove(source);
@@ -427,6 +458,10 @@ void Backend::apply(const QString &value, bool model, int side) {
             return selection;
         },
         [this, model](QImage ok) {
+            if (m_cancelled) {
+                finish(tr("Edit cancelled"));
+                return;
+            }
             if (ok.isNull()) {
                 finish(tr("Could not prepare the photo and mask."));
                 return;
@@ -457,4 +492,97 @@ void Backend::startEdit(bool model) {
     }
     startClient();
 }
-void Backend::startClient() { m_client.start("python3", m_args); }
+void Backend::startClient() {
+    if (m_cancelled) {
+        finish(tr("Edit cancelled"));
+        return;
+    }
+    m_client.start("python3", m_args);
+}
+void Backend::cancelJob() {
+    if (!cancellable())
+        return;
+    m_cancelled = true;
+    m_status = tr("Cancelling…");
+    emit changed();
+    if (!m_pending.isEmpty()) {
+        m_startup.stop();
+        m_server.kill();
+    } else if (m_client.state() != QProcess::NotRunning)
+        m_client.write("cancel\n");
+}
+void Backend::readProgress() {
+    while (m_client.canReadLine()) {
+        auto event = QJsonDocument::fromJson(m_client.readLine()).object();
+        if (!m_modelJob || m_cancelled || !event.contains("stage"))
+            continue;
+        auto stage = event.value("stage").toString();
+        m_stepsTotal = 0;
+        m_stepsDone = 0;
+        if (stage == "sampling") {
+            m_stepsDone = event.value("completed").toInt();
+            m_stepsTotal = event.value("total").toInt();
+            m_status =
+                m_stepsTotal ? tr("Sampling %1 of %2").arg(m_stepsDone).arg(m_stepsTotal) : tr("Sampling…");
+        } else if (stage == "queued" || stage == "waiting")
+            m_status = tr("Queued…");
+        else if (stage == "preparing" || stage == "loading" || stage == "loading_model")
+            m_status = tr("Preparing model…");
+        else if (stage == "conditioning")
+            m_status = tr("Encoding prompt…");
+        else if (stage == "vae_encode")
+            m_status = tr("Encoding reference…");
+        else if (stage == "vae_decode" || stage == "encoding")
+            m_status = tr("Finishing image…");
+        else
+            m_status = tr("Generating edit…");
+        emit changed();
+    }
+}
+QImage Backend::effectiveMask() const {
+    const auto &mask = m_state.mask;
+    if (!m_state.softness || mask.isNull())
+        return mask;
+    int radius = qMax(1, qRound(double(m_state.softness) * mask.width() / m_photo.width()));
+    if (m_effectiveKey != mask.cacheKey() || m_effectiveRadius != radius) {
+        m_effective = softenMask(mask, radius);
+        m_effectiveKey = mask.cacheKey();
+        m_effectiveRadius = radius;
+    }
+    return m_effective;
+}
+void Backend::setSoftness(int pixels) {
+    pixels = qBound(0, pixels, 24);
+    if (m_busy || !selected() || m_state.softness == pixels)
+        return;
+    remember();
+    m_state.softness = pixels;
+    m_state.result = {};
+    finish({});
+}
+void Backend::previewColor(QColor color) {
+    if (!selected() || !color.isValid())
+        return;
+    m_previewColor = color;
+    m_previewMaskKey = effectiveMask().cacheKey();
+    m_previewQueued = true;
+    if (!m_previewRunning)
+        renderPreview();
+}
+void Backend::renderPreview() {
+    auto mask = effectiveMask();
+    const auto key = mask.cacheKey();
+    m_previewQueued = false;
+    m_previewRunning = true;
+    readAsync([photo = m_photo, mask, color = m_previewColor] { return colorPreview(photo, mask, color); },
+              [this, key](QImage result) {
+                  m_previewRunning = false;
+                  if (key == m_previewMaskKey) {
+                      m_preview = result;
+                      ++m_previewVersion;
+                      emit previewChanged();
+                  }
+                  if (m_previewQueued)
+                      renderPreview();
+              });
+}
