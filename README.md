@@ -178,3 +178,7 @@ To repeat the original INT8 run, accept the terms in the official Comfy model re
 hf download ideogram-ai/Ideogram-4.6-dev-Comfy diffusion_models/ideogram_4.6_int8_convrot.safetensors --revision d93b2476272e07ca999f8931ed950b7d8691c2ac --local-dir models
 python benchmark.py --weights int8 --cli "$SD_CLI" "$run_dir/reference.png" "$run_dir/edited-int8.png"
 ```
+
+## License
+
+The scripts, patches, notes and measurements in this repository are released under the [MIT License](LICENSE). [`patches/adreno-x2-90-matmul.patch`](patches/adreno-x2-90-matmul.patch) modifies ggml as used by stable-diffusion.cpp, both MIT licensed. [`studio/`](studio/LICENSE) carries its own MIT notice for the Omarchy app-template starter files. The Ideogram 4.6 weights are not included and are licensed separately.
